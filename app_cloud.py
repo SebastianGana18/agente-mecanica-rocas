@@ -62,7 +62,15 @@ MAX_RAG_CANDIDATES = 30
 MAX_RAG_PAGES = 3
 MAX_RAG_CHARS = 12000
 MAX_RAG_SUMMARY_CHARS = 16000
-API_MAX_RETRIES = 3
+API_RETRY_DELAYS_S: Tuple[int, ...] = (2, 4, 8)
+MENSAJE_SERVIDOR_OCUPADO = (
+    "⚠️ El servidor de Gemini está temporalmente ocupado en este momento. "
+    "Por favor, intenta enviar tu consulta nuevamente en unos segundos."
+)
+MENSAJE_ERROR_GENERICO = (
+    "⚠️ No se pudo generar la respuesta en este momento debido a un problema temporal de conexión "
+    "con el servicio. Por favor, intenta nuevamente en unos segundos."
+)
 
 CSV_COLUMNS = [
     "Paper",
@@ -210,23 +218,65 @@ def obtener_cliente_gemini(api_key: str) -> genai.Client:
 
 
 def _es_error_reintentable_gemini(exc: Exception) -> bool:
+    """Detecta errores 503 UNAVAILABLE, sobrecarga temporal o límites transitorios de Gemini."""
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if status_code in {429, 500, 502, 503, 504}:
+        return True
     msg = str(exc).lower()
     return any(
         tok in msg
         for tok in (
+            "503",
+            "unavailable",
+            "overloaded",
+            "overload",
+            "high demand",
+            "try again later",
+            "temporarily",
+            "service unavailable",
             "429",
             "resource_exhausted",
             "quota",
             "rate",
             "too many requests",
-            "503",
-            "504",
             "500",
-            "unavailable",
+            "502",
+            "504",
+            "internal",
             "deadline",
             "timeout",
         )
     )
+
+
+def _llamar_gemini_con_reintentos(
+    fn: Any,
+    *,
+    etiqueta: str = "gemini",
+    sleep_fn: Any = time.sleep,
+) -> Any:
+    """
+    Ejecuta una llamada síncrona a Gemini con hasta 3 reintentos progresivos (2s, 4s, 8s)
+    ante errores 503 UNAVAILABLE o sobrecarga temporal del servidor.
+    """
+    total_reintentos = len(API_RETRY_DELAYS_S)
+    for intento in range(total_reintentos + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if not _es_error_reintentable_gemini(exc) or intento >= total_reintentos:
+                raise
+            espera = API_RETRY_DELAYS_S[intento]
+            logger.warning(
+                "[%s] Error temporal de servidor (%s). Reintento %d/%d en %ds...",
+                etiqueta,
+                type(exc).__name__,
+                intento + 1,
+                total_reintentos,
+                espera,
+            )
+            sleep_fn(espera)
+    return None
 
 
 def gemini_generate_text(
@@ -236,23 +286,19 @@ def gemini_generate_text(
     user_prompt: str,
     temperature: float = 0.0,
 ) -> str:
-    """Llamada síncrona a gemini-3.5-flash-lite con reintentos breves ante cuota/red."""
-    for intento in range(API_MAX_RETRIES):
-        try:
-            resp = client.models.generate_content(
-                model=LLM_MODEL,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=temperature,
-                ),
-            )
-            return (getattr(resp, "text", None) or "").strip()
-        except Exception as exc:
-            if not _es_error_reintentable_gemini(exc) or intento == API_MAX_RETRIES - 1:
-                raise
-            time.sleep((2.0 * (2**intento)) + random.uniform(0.2, 0.8))
-    return ""
+    """Llamada síncrona a Gemini con hasta 3 reintentos progresivos (2s, 4s, 8s)."""
+    resp = _llamar_gemini_con_reintentos(
+        lambda: client.models.generate_content(
+            model=LLM_MODEL,
+            contents=user_prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                temperature=temperature,
+            ),
+        ),
+        etiqueta="gemini_generate_text",
+    )
+    return (getattr(resp, "text", None) or "").strip()
 
 
 def _construir_herramientas_gemini() -> types.Tool:
@@ -1556,27 +1602,30 @@ def enrutar_consulta(
     consulta_rag = pregunta
 
     try:
-        resp = client.models.generate_content(
-            model=LLM_MODEL,
-            contents=pregunta,
-            config=types.GenerateContentConfig(
-                system_instruction=(
-                    "Eres el enrutador de un Agente Híbrido de Mecánica de Rocas.\n"
-                    "Debes decidir qué herramienta(s) llamar:\n"
-                    "- Llama a `consultar_tabla_minas` para preguntas cuantitativas, conteos, rankings, "
-                    "filtros por profundidad/UCS o datos tabulares de minas.\n"
-                    "- Llama a `buscar_teoria_rag` para teoría geomecánica, ecuaciones, criterios, "
-                    "resúmenes de papers, problemas de esfuerzos, sismicidad o contexto técnico.\n"
-                    "- Si la pregunta combina datos cuantitativos de minas Y teoría/problemas técnicos "
-                    "(por ejemplo: '¿Qué profundidad tiene Kidd Mine y qué problemas de altos esfuerzos presenta?'), "
-                    "llama a AMBAS herramientas a la vez."
-                ),
-                temperature=0.0,
-                tools=[_construir_herramientas_gemini()],
-                tool_config=types.ToolConfig(
-                    function_calling_config=types.FunctionCallingConfig(mode="ANY")
+        resp = _llamar_gemini_con_reintentos(
+            lambda: client.models.generate_content(
+                model=LLM_MODEL,
+                contents=pregunta,
+                config=types.GenerateContentConfig(
+                    system_instruction=(
+                        "Eres el enrutador de un Agente Híbrido de Mecánica de Rocas.\n"
+                        "Debes decidir qué herramienta(s) llamar:\n"
+                        "- Llama a `consultar_tabla_minas` para preguntas cuantitativas, conteos, rankings, "
+                        "filtros por profundidad/UCS o datos tabulares de minas.\n"
+                        "- Llama a `buscar_teoria_rag` para teoría geomecánica, ecuaciones, criterios, "
+                        "resúmenes de papers, problemas de esfuerzos, sismicidad o contexto técnico.\n"
+                        "- Si la pregunta combina datos cuantitativos de minas Y teoría/problemas técnicos "
+                        "(por ejemplo: '¿Qué profundidad tiene Kidd Mine y qué problemas de altos esfuerzos presenta?'), "
+                        "llama a AMBAS herramientas a la vez."
+                    ),
+                    temperature=0.0,
+                    tools=[_construir_herramientas_gemini()],
+                    tool_config=types.ToolConfig(
+                        function_calling_config=types.FunctionCallingConfig(mode="ANY")
+                    ),
                 ),
             ),
+            etiqueta="enrutar_consulta",
         )
         for call in extraer_function_calls_gemini(resp):
             if call["name"] == "consultar_tabla_minas":
@@ -1686,16 +1735,13 @@ def ejecutar_herramientas_plan(
     return res_tabla, res_rag
 
 
-def generar_respuesta_stream(
+def _construir_prompts_respuesta(
     pregunta_original: str,
     pregunta_reescrita: str,
     res_tabla: Optional[Dict[str, Any]],
     res_rag: Optional[Dict[str, Any]],
-    client: genai.Client,
-) -> Generator[str, None, None]:
-    """
-    Genera la respuesta final en español con streaming token a token usando Gemini 2.5 Flash.
-    """
+) -> Tuple[str, str]:
+    """Construye `(system_prompt, user_prompt)` con el contexto verificado de Pandas y/o RAG."""
     secciones_contexto: List[str] = []
 
     if res_tabla is not None:
@@ -1753,25 +1799,108 @@ def generar_respuesta_stream(
         )
         + f"\nCONTEXTO VERIFICADO:\n{contexto_total}"
     )
+    return system_prompt, user_prompt
 
-    try:
-        stream = client.models.generate_content_stream(
-            model=LLM_MODEL,
-            contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                temperature=0.15,
-            ),
-        )
-        for chunk in stream:
-            token = getattr(chunk, "text", None) or ""
-            if token:
-                yield token
-    except Exception as exc:
-        yield (
-            "\n\n⚠️ No se pudo completar la generación con la API de Gemini "
-            f"(posible límite momentáneo de cuota gratuita). Detalle: `{exc}`"
-        )
+
+def generar_respuesta_stream(
+    pregunta_original: str,
+    pregunta_reescrita: str,
+    res_tabla: Optional[Dict[str, Any]],
+    res_rag: Optional[Dict[str, Any]],
+    client: genai.Client,
+) -> Generator[str, None, None]:
+    """
+    Genera la respuesta final en español con streaming token a token usando Gemini.
+    Propaga excepciones transitorias (ej. 503 UNAVAILABLE a mitad del stream) para que el
+    contenedor pueda limpiar el texto parcial y reintentar de forma limpia.
+    """
+    system_prompt, user_prompt = _construir_prompts_respuesta(
+        pregunta_original, pregunta_reescrita, res_tabla, res_rag
+    )
+    stream = client.models.generate_content_stream(
+        model=LLM_MODEL,
+        contents=user_prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            temperature=0.15,
+        ),
+    )
+    for chunk in stream:
+        token = getattr(chunk, "text", None) or ""
+        if token:
+            yield token
+
+
+def renderizar_respuesta_stream_con_reintentos(
+    pregunta_original: str,
+    pregunta_reescrita: str,
+    res_tabla: Optional[Dict[str, Any]],
+    res_rag: Optional[Dict[str, Any]],
+    client: genai.Client,
+    *,
+    sleep_fn: Any = time.sleep,
+) -> str:
+    """
+    Renderiza la respuesta en streaming dentro de un contenedor limpio de Streamlit con hasta
+    3 reintentos automáticos (espera progresiva de 2s, 4s y 8s) ante errores 503 UNAVAILABLE
+    o sobrecarga temporal. Si falla a mitad del streaming, borra el texto incompleto, muestra
+    un aviso breve de estado y regenera la respuesta desde cero. Nunca expone errores crudos.
+    """
+    aviso_placeholder = st.empty()
+    texto_placeholder = st.empty()
+    total_reintentos = len(API_RETRY_DELAYS_S)
+
+    for intento in range(total_reintentos + 1):
+        acumulado = ""
+        try:
+            for token in generar_respuesta_stream(
+                pregunta_original,
+                pregunta_reescrita,
+                res_tabla,
+                res_rag,
+                client,
+            ):
+                acumulado += token
+                texto_placeholder.markdown(acumulado + "▌")
+
+            aviso_placeholder.empty()
+            if acumulado.strip():
+                texto_placeholder.markdown(acumulado)
+                return acumulado
+            texto_placeholder.warning(MENSAJE_SERVIDOR_OCUPADO)
+            return MENSAJE_SERVIDOR_OCUPADO
+        except Exception as exc:
+            logger.warning(
+                "[stream] Interrupción en intento %d/%d (%s): %s",
+                intento + 1,
+                total_reintentos + 1,
+                type(exc).__name__,
+                str(exc)[:240],
+            )
+            # Limpiar inmediatamente cualquier texto parcial renderizado antes de reintentar o avisar
+            texto_placeholder.empty()
+
+            if _es_error_reintentable_gemini(exc) and intento < total_reintentos:
+                espera = API_RETRY_DELAYS_S[intento]
+                aviso_placeholder.info(
+                    f"⏳ Servidor ocupado temporalmente, reintentando ({intento + 1}/{total_reintentos})..."
+                )
+                sleep_fn(espera)
+                aviso_placeholder.empty()
+                continue
+
+            aviso_placeholder.empty()
+            mensaje_final = (
+                MENSAJE_SERVIDOR_OCUPADO
+                if _es_error_reintentable_gemini(exc)
+                else MENSAJE_ERROR_GENERICO
+            )
+            texto_placeholder.warning(mensaje_final)
+            return mensaje_final
+
+    aviso_placeholder.empty()
+    texto_placeholder.warning(MENSAJE_SERVIDOR_OCUPADO)
+    return MENSAJE_SERVIDOR_OCUPADO
 
 
 # =============================================================================
@@ -1976,14 +2105,12 @@ def main() -> None:
                 status.update(label=f"Completado: {etiqueta}", state="complete")
 
             st.caption(etiqueta)
-            respuesta_texto = st.write_stream(
-                generar_respuesta_stream(
-                    pregunta_usuario,
-                    pregunta_reescrita,
-                    res_tabla,
-                    res_rag,
-                    client,
-                )
+            respuesta_texto = renderizar_respuesta_stream_con_reintentos(
+                pregunta_usuario,
+                pregunta_reescrita,
+                res_tabla,
+                res_rag,
+                client,
             )
 
             meta_respuesta = {
