@@ -57,6 +57,8 @@ LLM_MODEL = "gemini-3.5-flash-lite"
 TOKEN_PATTERN = r"(?u)\b[a-z0-9]{2,}\b"
 BM25_WEIGHT = 0.55
 TFIDF_WEIGHT = 0.45
+EXACT_PHRASE_BOOST = 0.45
+SECONDARY_BIGRAM_BOOST = 0.12
 
 MAX_RAG_CANDIDATES = 30
 MAX_RAG_PAGES = 3
@@ -443,6 +445,7 @@ class CloudHybridIndex:
         tfidf_ngram_range: Tuple[int, int] = (1, 2),
         bm25_matrix: Optional[sparse.csr_matrix] = None,
         bm25_vocab: Optional[Dict[str, int]] = None,
+        bm25_ngram_range: Tuple[int, int] = (1, 2),
     ) -> None:
         self.chunks = chunks
         self.papers = sorted(set(papers))
@@ -465,7 +468,7 @@ class CloudHybridIndex:
         self.bm25_cv = (
             CountVectorizer(
                 vocabulary=bm25_vocab,
-                ngram_range=(1, 1),
+                ngram_range=bm25_ngram_range,
                 binary=True,
                 token_pattern=TOKEN_PATTERN,
                 dtype=np.float32,
@@ -476,6 +479,16 @@ class CloudHybridIndex:
 
         self.tfidf_terms = len(tfidf_vocab) if tfidf_vocab else 0
         self.bm25_terms = len(bm25_vocab) if bm25_vocab else 0
+        self._norm_texts: List[str] = [
+            " "
+            + preprocesar_para_busqueda(
+                f"{c.get('seccion', '')} {c.get('text', '')}"
+                if c.get("seccion") and c.get("seccion") != "General"
+                else str(c.get("text", ""))
+            )
+            + " "
+            for c in self.chunks
+        ]
 
         self.by_paper: Dict[str, List[int]] = {}
         self.by_paper_page: Dict[Tuple[str, int], List[int]] = {}
@@ -520,6 +533,7 @@ class CloudHybridIndex:
         )
         titulos_p1 = meta.get("titulos_p1") or {}
         ng = tuple(tfidf_vdata.get("ngram_range") or (1, 2))
+        bm25_ng = tuple(bm25_vdata.get("ngram_range") or (1, 1))
 
         return cls(
             chunks=chunks,
@@ -531,6 +545,7 @@ class CloudHybridIndex:
             tfidf_ngram_range=(int(ng[0]), int(ng[1])),
             bm25_matrix=X_bm25,
             bm25_vocab={str(k): int(v) for k, v in (bm25_vdata.get("vocabulary") or {}).items()},
+            bm25_ngram_range=(int(bm25_ng[0]), int(bm25_ng[1])),
         )
 
     def count(self) -> int:
@@ -542,10 +557,11 @@ class CloudHybridIndex:
         *,
         n_results: int = MAX_RAG_CANDIDATES,
         paper_filter: Optional[str] = None,
+        exact_phrases: Optional[Iterable[str]] = None,
     ) -> List[Tuple[float, Dict[str, Any]]]:
         """
-        Combina Okapi BM25 + similitud coseno TF-IDF (unigramas y bigramas) sobre
-        todos los chunks o restringido a `paper_filter`.
+        Combina Okapi BM25 + similitud coseno TF-IDF (unigramas y bigramas) + refuerzo de
+        frases técnicas exactas sobre todos los chunks o restringido a `paper_filter`.
         """
         if self.count() == 0 or self.tfidf_matrix is None or self.bm25_matrix is None:
             return []
@@ -569,13 +585,13 @@ class CloudHybridIndex:
         bm25_scores = np.zeros(n_sub, dtype=np.float32)
         tfidf_scores = np.zeros(n_sub, dtype=np.float32)
 
-        # 1) Okapi BM25 exacto mediante multiplicación dispersa CSR
+        # 1) Okapi BM25 exacto (unigramas + bigramas) mediante multiplicación dispersa CSR
         if self.bm25_cv is not None:
             q_bm25 = self.bm25_cv.transform([q_proc]).astype(np.float32)
             if q_bm25.nnz > 0:
                 bm25_scores = np.asarray(X_bm25_sub.dot(q_bm25.T).toarray(), dtype=np.float32).ravel()
 
-        # 2) Similitud coseno TF-IDF (sublinear TF + IDF guardado + norma L2)
+        # 2) Similitud coseno TF-IDF (unigramas + bigramas, sublinear TF + IDF guardado + norma L2)
         if self.tfidf_cv is not None and self.tfidf_idf is not None and self.tfidf_idf.size > 0:
             q_cnt = self.tfidf_cv.transform([q_proc]).tocsr().astype(np.float32)
             if q_cnt.nnz > 0:
@@ -590,12 +606,54 @@ class CloudHybridIndex:
 
         max_bm25 = float(bm25_scores.max()) if bm25_scores.size else 0.0
         max_tfidf = float(tfidf_scores.max()) if tfidf_scores.size else 0.0
-        if max_bm25 <= 0.0 and max_tfidf <= 0.0:
-            return []
 
         bm25_norm = (bm25_scores / max_bm25) if max_bm25 > 0.0 else bm25_scores
         tfidf_norm = (tfidf_scores / max_tfidf) if max_tfidf > 0.0 else tfidf_scores
         combined = (BM25_WEIGHT * bm25_norm) + (TFIDF_WEIGHT * tfidf_norm)
+
+        # 3) Boost por coincidencia literal de frases técnicas exactas y bigramas clave
+        primary_phrases: List[str] = []
+        vistos_p: set[str] = set()
+        for ph in exact_phrases or ():
+            p_norm = preprocesar_para_busqueda(ph)
+            if len(p_norm.split()) >= 2 and p_norm not in vistos_p:
+                vistos_p.add(p_norm)
+                primary_phrases.append(p_norm)
+
+        # Bigramas técnicos consecutivos del inicio de la consulta (si existen en vocabulario TF-IDF)
+        secondary_bigrams: List[str] = []
+        if self.tfidf_cv is not None and isinstance(self.tfidf_cv.vocabulary, dict):
+            vocab_tfidf = self.tfidf_cv.vocabulary
+            q_toks = [t for t in q_proc.split() if len(t) >= 2]
+            for a, b in zip(q_toks[:10], q_toks[1:11]):
+                bg = f"{a} {b}"
+                if bg in vocab_tfidf and bg not in vistos_p and bg not in secondary_bigrams:
+                    secondary_bigrams.append(bg)
+                    if len(secondary_bigrams) >= 5:
+                        break
+
+        if primary_phrases or secondary_bigrams:
+            phrase_boost = np.zeros(n_sub, dtype=np.float32)
+            for local_i in range(n_sub):
+                doc_idx = idxs[local_i] if idxs is not None else local_i
+                doc_txt = self._norm_texts[doc_idx]
+                boost_val = 0.0
+                for ph in primary_phrases:
+                    needle = f" {ph} "
+                    if needle in doc_txt:
+                        occ = doc_txt.count(needle)
+                        boost_val += EXACT_PHRASE_BOOST * (1.0 + 0.20 * min(occ - 1, 2))
+                sec_val = 0.0
+                for bg in secondary_bigrams:
+                    if f" {bg} " in doc_txt:
+                        sec_val += SECONDARY_BIGRAM_BOOST
+                boost_val += min(sec_val, SECONDARY_BIGRAM_BOOST * 2.0)
+                if boost_val > 0.0:
+                    phrase_boost[local_i] = boost_val
+            combined = combined + phrase_boost
+
+        if float(combined.max()) <= 0.0:
+            return []
 
         positivos = np.flatnonzero(combined > 0.0)
         if positivos.size == 0:
@@ -1226,34 +1284,205 @@ def detectar_paper_objetivo(
     return None
 
 
+SPANISH_QUERY_STOPWORDS = {
+    "que", "es", "son", "el", "la", "los", "las", "de", "del", "en", "un", "una", "unos", "unas",
+    "por", "para", "con", "sin", "como", "cual", "cuales", "quien", "quienes", "donde", "cuando",
+    "porque", "sobre", "entre", "desde", "hasta", "hacia", "se", "su", "sus", "al", "lo", "le",
+    "les", "me", "te", "nos", "fue", "fueron", "era", "tiene", "tienen", "hay", "mas", "muy",
+    "pero", "o", "u", "y", "e", "ni", "si", "no", "ya", "esta", "este", "estos", "estas", "ese",
+    "esa", "esos", "esas", "eso", "esto", "ser", "estar", "hacer", "puede", "pueden", "significa",
+    "define", "explica", "explicame", "explicar", "dime", "dame", "hazme", "resumen", "resume",
+    "resumeme", "trata", "habla", "dice", "segun", "numero", "estabilidad", "metodo", "formula",
+    "ecuacion", "criterio", "paper", "articulo", "documento", "estudio", "mina", "minas",
+}
+
+GLOSARIO_GEOTECNICO_ES_EN: List[Tuple[str, Tuple[str, ...], str]] = [
+    (
+        r"\b(?:numero\s+de\s+estabilidad|stability\s+number|n\s*')\b",
+        ("stability number", "mathews stability number"),
+        "stability number Mathews Potvin N' Q' stability graph open stope",
+    ),
+    (
+        r"\b(?:grafico\s+de\s+estabilidad|metodo\s+de\s+estabilidad|stability\s+graph)\b",
+        ("stability graph", "mathews stability graph"),
+        "stability graph Mathews Potvin stability number hydraulic radius open stope",
+    ),
+    (
+        r"\b(?:radio\s+hidraulico|factor\s+de\s+forma|hydraulic\s+radius)\b",
+        ("hydraulic radius", "shape factor"),
+        "hydraulic radius shape factor stability graph open stope",
+    ),
+    (
+        r"\b(?:estallidos?\s+de\s+rocas?|rock\s*bursts?)\b",
+        ("rockburst", "rock burst"),
+        "rockburst rock burst seismic hazard strainburst dynamic loading mitigation",
+    ),
+    (
+        r"\b(?:fractura(?:miento|cion)\s+hidraulic[oa]|hydraulic\s+fracturing)\b",
+        ("hydraulic fracturing",),
+        "hydraulic fracturing preconditioning mining induced seismicity stress",
+    ),
+    (
+        r"\b(?:formula\s+de\s+confinamiento|resistencia\s+de\s+pilares?|diseno\s+de\s+pilares?|pillar\s+strength|confinement\s+formula)\b",
+        ("pillar strength", "confinement formula"),
+        "pillar strength confinement formula Lunder Pakalnis UCS hard rock pillars",
+    ),
+    (
+        r"\b(?:soporte\s+dinamico|fortificacion|ground\s+support)\b",
+        ("ground support", "dynamic capacity"),
+        "ground support dynamic loading capacity energy absorption rockbolt",
+    ),
+    (
+        r"\b(?:esfuerzos?\s+in\s+situ|tensor\s+de\s+esfuerzos?|in\s+situ\s+stress)\b",
+        ("in situ stress", "stress tensor"),
+        "in situ stress full tensor principal stress measurement weighted ranking",
+    ),
+    (
+        r"\b(?:hundimiento\s+por\s+bloques|mineria\s+por\s+hundimiento|block\s+caving|cave\s+mining)\b",
+        ("cave mining", "block caving"),
+        "cave mining block caving sublevel caving hazards airblast mudrush",
+    ),
+    (
+        r"\b(?:caserones?\s+abiertos?|sublevel\s+open\s+stoping|open\s+stope)\b",
+        ("open stope", "sublevel open stoping"),
+        "sublevel open stoping open stope design stability graph dilution",
+    ),
+    (
+        r"\b(?:aguas?\s+subterraneas?|groundwater)\b",
+        ("groundwater",),
+        "groundwater inflow underground mining dewatering hydrogeology",
+    ),
+    (
+        r"\b(?:peligro\s+sismico|riesgo\s+sismico|sismicidad\s+inducida|seismic\s+hazard|seismic\s+risk)\b",
+        ("seismic hazard", "seismic risk"),
+        "seismic hazard seismic risk management induced seismicity mine planning",
+    ),
+    (
+        r"\b(?:excavacion\s+de\s+piques?|desarrollo\s+vertical|shaft\s+boring|vertical\s+development)\b",
+        ("shaft boring", "vertical development"),
+        "shaft boring vertical development mechanical excavation ground support shaft",
+    ),
+    (
+        r"\b(?:compresion\s+uniaxial|resistencia\s+a\s+la\s+compresion|uniaxial\s+compressive\s+strength)\b",
+        ("uniaxial compressive strength", "unconfined compressive strength"),
+        "uniaxial compressive strength UCS unconfined compressive strength rock mass",
+    ),
+    (
+        r"\b(?:criterio\s+de\s+hoek|hoek\s*[- ]?\s*brown)\b",
+        ("hoek brown",),
+        "Hoek Brown failure criterion rock mass strength GSI UCS",
+    ),
+]
+
+
+def extraer_frases_y_expansiones_geotecnicas(texto: str) -> Tuple[List[str], List[str]]:
+    """
+    Identifica frases técnicas geomecánicas estándar (ES/EN) para garantizar:
+    1) Frases exactas (ej. 'stability number') para el phrase boost en CloudHybridIndex.
+    2) Términos técnicos en inglés (ej. 'Mathews', 'Potvin', 'N\'') aun si la traducción LLM se acorta o falla.
+    """
+    norm = normalizar_texto(texto)
+    frases: List[str] = []
+    expansiones: List[str] = []
+    vistas_f: set[str] = set()
+    vistas_e: set[str] = set()
+    for patron, ph_tuple, exp_str in GLOSARIO_GEOTECNICO_ES_EN:
+        if re.search(patron, norm, flags=re.IGNORECASE):
+            for ph in ph_tuple:
+                if ph not in vistas_f:
+                    vistas_f.add(ph)
+                    frases.append(ph)
+            if exp_str not in vistas_e:
+                vistas_e.add(exp_str)
+                expansiones.append(exp_str)
+    return frases, expansiones
+
+
+def _combinar_sin_duplicados_palabras(base: str, extra: str) -> str:
+    """Agrega términos técnicos de `extra` que no estén ya presentes en `base`, preservando el orden."""
+    if not extra:
+        return base.strip()
+    if not base:
+        return extra.strip()
+    base_norm = preprocesar_para_busqueda(base)
+    vistos = set(base_norm.split())
+    añadidos: List[str] = []
+    for tok in extra.split():
+        tn = preprocesar_para_busqueda(tok)
+        if not tn or tn in vistos:
+            continue
+        vistos.add(tn)
+        añadidos.append(tok)
+    return f"{base.strip()} {' '.join(añadidos)}".strip() if añadidos else base.strip()
+
+
+def _construir_consulta_busqueda_hibrida(consulta_original: str, consulta_en: str) -> str:
+    """
+    Combina la consulta traducida/expandida al inglés con tokens informativos de la consulta
+    original (nombres propios, acrónimos, cifras), filtrando stopwords en español ('el', 'es',
+    'que', 'de') para evitar falsos positivos con 'El Teniente' o ruido OCR.
+    """
+    q_en = (consulta_en or "").strip()
+    q_orig = (consulta_original or "").strip()
+    if not q_en:
+        return q_orig
+
+    vistos_en = set(preprocesar_para_busqueda(q_en).split())
+    extras: List[str] = []
+    for tok in preprocesar_para_busqueda(q_orig).split():
+        if len(tok) < 3 or tok in SPANISH_QUERY_STOPWORDS or tok in vistos_en:
+            continue
+        vistos_en.add(tok)
+        extras.append(tok)
+    return f"{q_en} {' '.join(extras)}".strip() if extras else q_en
+
+
 @st.cache_data(show_spinner=False, max_entries=256)
 def traducir_y_expandir_consulta_ingles(consulta: str, _api_key_hash: str, api_key: str) -> str:
     """
     Traduce la consulta al inglés técnico y agrega sinónimos/términos clave de
     mecánica de rocas (con caché) para maximizar la recuperación BM25 + TF-IDF.
+    Aplica refuerzo determinista de terminología geotécnica estándar (ej. 'número de estabilidad'
+    -> 'stability number Mathews Potvin N\'').
     """
     q = consulta.strip()
     if not q:
         return q
+    frases_geo, exp_geo = extraer_frases_y_expansiones_geotecnicas(q)
+    expansion_local = " ".join(exp_geo).strip()
+
     client = obtener_cliente_gemini(api_key)
+    trad = ""
     try:
         trad = gemini_generate_text(
             client,
             system_prompt=(
-                "Translate the following rock mechanics / mining engineering query into technical English "
-                "for BM25 + TF-IDF scientific literature retrieval, and append 4 to 8 closely related "
-                "technical keywords or standard acronyms (e.g., UCS, uniaxial compressive strength, "
-                "confinement formula, rockburst, seismic hazard, ground support, hydraulic fracturing, "
-                "pillar strength, stability graph, block caving, sublevel stoping). "
-                "Preserve proper mine names, author names (e.g. Mathews, Hoek-Brown, Lunder, Pakalnis), "
-                "and units. Return ONLY a single clean line of search terms without quotes, bullets, or explanations."
+                "Translate the following rock mechanics / mining engineering query into precise technical English "
+                "for BM25 + TF-IDF scientific literature retrieval. Put the EXACT primary English technical phrase "
+                "FIRST, followed by 4 to 8 closely related domain keywords, author names, or standard acronyms. "
+                "Examples:\n"
+                "- '¿qué es el número de estabilidad?' -> stability number Mathews Potvin N' Q' stability graph open stope design\n"
+                "- '¿cómo funciona el fracturamiento hidráulico?' -> hydraulic fracturing preconditioning induced seismicity stress reduction\n"
+                "- 'fórmula de confinamiento de pilares' -> pillar strength confinement formula Lunder Pakalnis UCS hard rock pillars\n"
+                "Preserve proper mine names, author names (Mathews, Potvin, Hoek-Brown, Lunder, Pakalnis), and units. "
+                "Return ONLY a single clean line of English search terms without quotes, bullets, or explanations."
             ),
             user_prompt=q,
             temperature=0.0,
         )
-        return trad if trad else q
     except Exception:
-        return q
+        trad = ""
+
+    if trad and expansion_local:
+        # Asegura que las frases exactas clave del glosario aparezcan al inicio junto a la traducción LLM
+        prefijo = " ".join(ph for ph in frases_geo if ph not in preprocesar_para_busqueda(trad))
+        base = f"{prefijo} {trad}".strip() if prefijo else trad
+        return _combinar_sin_duplicados_palabras(base, expansion_local)
+    if trad:
+        return trad
+    if expansion_local:
+        return expansion_local
+    return q
 
 
 def unir_chunks_sin_solape(chunks: List[str], max_overlap: int = 220) -> str:
@@ -1400,14 +1629,17 @@ def buscar_teoria_rag(
     *,
     consulta_en: Optional[str] = None,
     pregunta_original: Optional[str] = None,
+    es_seguimiento: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
-    Recuperación híbrida local BM25 + similitud coseno TF-IDF con Parent-Page Retrieval:
-    1. Detecta si el usuario apunta a un paper específico (detectar_paper_objetivo).
+    Recuperación híbrida local BM25 + similitud coseno TF-IDF (unigramas + bigramas + boost de
+    frases exactas) con Parent-Page Retrieval:
+    1. Detecta si el usuario apunta a un paper específico (detectar_paper_objetivo). Solo permite
+       heredar el paper del historial cuando la pregunta es explícita o implícitamente de seguimiento.
     2. Si se detecta un paper específico y pide resumirlo, activa el Modo Resumen (16.000 chars).
-    3. En otro caso, busca localmente sobre `./rocas_db_cloud/` combinando BM25 + TF-IDF
-       (restringido al paper detectado si aplica) usando la consulta traducida/expandida al inglés
-       y reconstruye hasta 3 páginas completas sin solape.
+    3. En otro caso, busca localmente sobre `./rocas_db_cloud/` combinando BM25 + TF-IDF + boost de
+       frases exactas (restringido al paper detectado si aplica) y reconstruye hasta 3 páginas
+       completas sin solape.
     """
     if store.count() == 0:
         return {
@@ -1423,7 +1655,19 @@ def buscar_teoria_rag(
             ),
         }
 
-    texto_deteccion = " ".join(x for x in (pregunta_original, consulta) if x).strip()
+    seguimiento_activo = (
+        es_seguimiento
+        if es_seguimiento is not None
+        else (bool(pregunta_original) and es_pregunta_de_seguimiento(pregunta_original))
+    )
+
+    # Si la pregunta es conceptual/independiente, evaluar paper objetivo SOLO sobre la pregunta
+    # original del usuario para que nunca quede pegado un paper del turno anterior.
+    if pregunta_original and not seguimiento_activo:
+        texto_deteccion = pregunta_original.strip()
+    else:
+        texto_deteccion = " ".join(x for x in (pregunta_original, consulta) if x).strip()
+
     titulos_p1 = store.obtener_titulos_p1()
     paper_objetivo = detectar_paper_objetivo(
         texto_deteccion, store.papers, titulos_p1=titulos_p1
@@ -1431,18 +1675,24 @@ def buscar_teoria_rag(
     es_resumen = bool(paper_objetivo and RE_MODO_RESUMEN.search(texto_deteccion))
 
     q_en = consulta_en or consulta
+    frases_exactas, exp_geo = extraer_frases_y_expansiones_geotecnicas(
+        f"{pregunta_original or ''} {consulta}"
+    )
+    if exp_geo:
+        q_en = _combinar_sin_duplicados_palabras(q_en, " ".join(exp_geo))
 
     if paper_objetivo and es_resumen:
         return _construir_contexto_resumen_paper(
             store, paper_objetivo, q_en, max_chars=MAX_RAG_SUMMARY_CHARS
         )
 
-    # Combinar consulta expandida en inglés + consulta original para rescatar nombres propios y acrónimos
-    query_busqueda = f"{q_en} {consulta}".strip()
+    # Combinar consulta expandida en inglés + tokens útiles de la consulta original (sin stopwords ES)
+    query_busqueda = _construir_consulta_busqueda_hibrida(consulta, q_en)
     hits = store.query(
         query_busqueda,
         n_results=MAX_RAG_CANDIDATES,
         paper_filter=paper_objetivo,
+        exact_phrases=frases_exactas,
     )
     if not hits:
         return {
@@ -1524,10 +1774,32 @@ def buscar_teoria_rag(
 # =============================================================================
 
 RE_ANAFORICA = re.compile(
-    r"(?i)(?:^\s*(?:y\s+|pero\s+|entonces\s+)?(?:cuales?\s+son|cual\s+es\s+su|que\s+tal|y\s+su|"
-    r"y\s+las?\s+de|y\s+los?\s+de|y\s+en\s+|de\s+que\s+paper|donde\s+esta|que\s+problemas|"
-    r"cual\s+fue|cuanto\s+es|dame\s+mas|explica\s+eso)|\b(?:esa\s+mina|ese\s+paper|esas\s+minas|"
-    r"la\s+anterior|las\s+anteriores|su\s+ucs|su\s+profundidad|sus\s+esfuerzos)\b)"
+    r"(?i)(?:"
+    # Conectores iniciales explícitos de continuación ('y sus conclusiones', 'y cuáles son', 'pero...')
+    r"^\s*(?:y|pero|entonces|ademas|tambien)\s+|"
+    # Preguntas elípticas sin sujeto explícito referidas al turno anterior
+    r"^\s*(?:cuales?\s+son\s*\??$|cual\s+es\s+su\b|que\s+tal\b|que\s+mas\b|"
+    r"de\s+que\s+paper\b|donde\s+(?:esta|queda)\s*\??$|"
+    r"que\s+problemas?\s+(?:tiene|presenta|menciona)\b|"
+    r"que\s+(?:concluye|conclusiones\s+(?:tiene|saca|presenta)|propone|recomienda|dice|menciona|habla)\b|"
+    r"que\s+(?:formulas?|ecuacion(?:es)?|metodologia|minas?)\s+(?:propone|usa|emplea|aplica|presenta|analiza|estudia|incluye|menciona)\b|"
+    r"como\s+lo\s+(?:calcula|hace|resuelve|estima|determina|explica)\b|"
+    r"cual\s+fue\b|cuanto\s+(?:es|vale|mide)\s*\??$|"
+    r"dame\s+mas\b|hablame\s+mas\b|profundiza\b|amplia\b|detalla\b|continua\b|resumelo\b|explicamelo\b)|"
+    # Demostrativos / referencias explícitas a entidades mencionadas en el turno anterior
+    r"\b(?:ese|esa|esos|esas|este|esta|estos|estas|dicho|dicha|dichos|dichas|mismo|misma)\s+"
+    r"(?:paper|articulo|documento|estudio|trabajo|mina|minas|metodo|ecuacion|formula|criterio|grafico|autor|autores|modelo|caso|tema|resultado|resultados)\b|"
+    # Referencia definida al documento/autor previo cuando NO nombra uno nuevo ('el paper', 'del artículo', pero NO 'el paper de Mathews')
+    r"\b(?:el|del|al|los)\s+(?:paper|articulo|documento|estudio|trabajo|autor|autores)\b(?!\s+(?:de|del|sobre|titulado)\b)|"
+    # Pronombres y expresiones de remisión al turno previo
+    r"\b(?:la\s+anterior|el\s+anterior|las\s+anteriores|los\s+anteriores|lo\s+anterior|"
+    r"explica\s+(?:eso|esto)|sobre\s+(?:eso|esto)|de\s+(?:eso|esto)|ahi|alli)\b|"
+    # Posesivos sobre atributos del paper o mina previa
+    r"\b(?:su|sus)\s+(?:ucs|profundidad|profundidades|ubicacion|esfuerzos?|conclusion(?:es)?|"
+    r"metodologia|resultados?|ecuacion(?:es)?|formulas?|objetivos?|limitacion(?:es)?|"
+    r"aplicacion(?:es)?|enfoque|modelo|autor(?:es)?|problemas?|riesgos?|peligros?|"
+    r"sismicidad|soporte|fortificacion|metodo|base\s+de\s+datos|datos|casos?|paginas?|titulo|ano|aportes?|contribucion(?:es)?)\b"
+    r")"
 )
 
 RE_PISTA_TABULAR = re.compile(
@@ -1538,12 +1810,35 @@ RE_PISTA_TABULAR = re.compile(
 )
 
 RE_PISTA_TEORICA = re.compile(
-    r"(?i)\b(?:problemas?|esfuerzos?|stress|estallid|rockburst|sismic|seismic|mathews|lunder|"
+    r"(?i)\b(?:problemas?|esfuerzos?|stress|estallid|rockburst|sismic|seismic|mathews|potvin|lunder|"
     r"pakalnis|hoek|brown|block\s+caving|sublevel|fortificaci[oó]n|soporte|support|ecuaci[oó]n|"
-    r"f[oó]rmula|criterio|mecanismo|inestabilidad|diluci[oó]n|pilares?|pillar|dise[ñn]o|"
-    r"metodolog[íi]a|explica|por\s+qu[ée]|c[oó]mo\s+funciona|causa|mitigaci[oó]n|peligro|"
-    r"resumen|resume|res[úu]meme|sintetiza|de\s+qu[ée]\s+trata|paper|art[íi]culo)\b"
+    r"f[oó]rmula|criterio|mecanismo|estabilidad|stability|inestabilidad|radio\s+hidraulico|"
+    r"hydraulic\s+radius|confinamiento|diluci[oó]n|pilares?|pillar|dise[ñn]o|metodolog[íi]a|"
+    r"explica|definici[oó]n|que\s+es|que\s+son|por\s+qu[ée]|c[oó]mo\s+funciona|causa|mitigaci[oó]n|"
+    r"peligro|resumen|resume|res[úu]meme|sintetiza|de\s+qu[ée]\s+trata|paper|art[íi]culo)\b"
 )
+
+
+RE_NUEVO_PAPER_EXPLICITO = re.compile(
+    r"(?i)\b(?:el|del|al|un|una)?\s*(?:paper|articulo|documento|estudio|trabajo)\s+(?:de|del|sobre|titulado)\s+[a-z0-9]"
+)
+
+
+def es_pregunta_de_seguimiento(pregunta: str) -> bool:
+    """
+    Devuelve True únicamente si la pregunta contiene una referencia explícita o implícita
+    al turno anterior (ej. 'ese paper', 'y sus conclusiones', '¿qué más dice?', 'su UCS').
+    Las preguntas conceptuales independientes (ej. '¿qué es el número de estabilidad?') o que
+    nombran un nuevo paper explícito ('¿qué dice el paper de Kiruna?') devuelven False.
+    """
+    q_norm = re.sub(r"^[¿¡\s]+", "", normalizar_texto(pregunta)).strip()
+    if not q_norm:
+        return False
+    if RE_NUEVO_PAPER_EXPLICITO.search(q_norm) and not re.search(
+        r"\b(?:ese|esa|este|esta|dicho|dicha|anterior|mismo|misma)\b", q_norm
+    ):
+        return False
+    return bool(RE_ANAFORICA.search(q_norm))
 
 
 def reescribir_pregunta_con_historial(
@@ -1552,16 +1847,12 @@ def reescribir_pregunta_con_historial(
     client: genai.Client,
 ) -> str:
     """
-    Si la pregunta es un seguimiento corto o contiene referencias anafóricas
-    ('¿y cuáles son?', '¿cuál es su UCS?'), la reescribe usando los últimos turnos
-    para que sea 100% autocontenida antes de enrutar.
+    Reescribe la pregunta usando los últimos turnos ÚNICAMENTE cuando contiene una referencia
+    explícita o implícita al mensaje previo ('ese paper', 'y sus conclusiones', '¿qué más dice?',
+    'su UCS'). Si es una pregunta conceptual o temática independiente, se devuelve intacta sin
+    heredar el paper ni el autor del turno anterior.
     """
-    if not historial:
-        return pregunta
-
-    palabras = pregunta.strip().split()
-    es_seguimiento = len(palabras) <= 8 or bool(RE_ANAFORICA.search(pregunta))
-    if not es_seguimiento:
+    if not historial or not es_pregunta_de_seguimiento(pregunta):
         return pregunta
 
     ultimos = historial[-6:]
@@ -1574,9 +1865,12 @@ def reescribir_pregunta_con_historial(
             client,
             system_prompt=(
                 "Reescribe la última pregunta del usuario en español para que sea completamente "
-                "autocontenida, resolviendo pronombres y referencias implícitas ('su UCS', '¿y cuáles son?', "
-                "'esa mina') usando el historial de conversación. "
-                "Si la pregunta ya es autocontenida, devuélvela sin cambios. "
+                "autocontenida, resolviendo únicamente pronombres y referencias explícitas o implícitas "
+                "al mensaje anterior ('ese paper', 'y sus conclusiones', '¿qué más dice?', 'su UCS', 'esa mina').\n"
+                "REGLA CRÍTICA: NUNCA agregues el nombre de un paper, autor o mina del historial si la "
+                "pregunta actual es una pregunta conceptual o independiente sobre otro tema (por ejemplo, "
+                "'¿qué es el número de estabilidad?' o '¿cómo funciona el block caving?'). "
+                "Si la pregunta ya es autocontenida, devuélvela EXACTAMENTE igual sin cambios.\n"
                 "Devuelve ÚNICAMENTE la pregunta reescrita, sin explicaciones."
             ),
             user_prompt=f"HISTORIAL:\n{contexto_hist}\n\nPREGUNTA ACTUAL:\n{pregunta}",
@@ -1671,6 +1965,9 @@ def ejecutar_herramientas_plan(
     df_minas: pd.DataFrame,
     store: CloudHybridIndex,
     api_key: str,
+    *,
+    pregunta_usuario: Optional[str] = None,
+    es_seguimiento: Optional[bool] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """
     Ejecuta consultar_tabla_minas y/o buscar_teoria_rag.
@@ -1718,7 +2015,8 @@ def ejecutar_herramientas_plan(
             plan["consulta_rag"],
             store,
             consulta_en=consulta_en,
-            pregunta_original=pregunta,
+            pregunta_original=pregunta_usuario if pregunta_usuario is not None else pregunta,
+            es_seguimiento=es_seguimiento,
         )
 
     if usar_tabla and usar_rag:
@@ -2088,8 +2386,13 @@ def main() -> None:
         with st.chat_message("assistant"):
             historial_previo = st.session_state.mensajes[:-1]
             with st.status("Analizando consulta y ejecutando herramientas...", expanded=False) as status:
-                pregunta_reescrita = reescribir_pregunta_con_historial(
-                    pregunta_usuario, historial_previo, client
+                pregunta_es_seguimiento = bool(historial_previo) and es_pregunta_de_seguimiento(
+                    pregunta_usuario
+                )
+                pregunta_reescrita = (
+                    reescribir_pregunta_con_historial(pregunta_usuario, historial_previo, client)
+                    if pregunta_es_seguimiento
+                    else pregunta_usuario
                 )
                 plan = enrutar_consulta(pregunta_reescrita, df_minas, client)
                 etiqueta = etiqueta_herramienta(plan["usar_tabla"], plan["usar_rag"])
@@ -2101,6 +2404,8 @@ def main() -> None:
                     df_minas,
                     store,
                     api_key,
+                    pregunta_usuario=pregunta_usuario,
+                    es_seguimiento=pregunta_es_seguimiento,
                 )
                 status.update(label=f"Completado: {etiqueta}", state="complete")
 
